@@ -55,22 +55,32 @@ struct Args {
 }
 
 fn build(a: &Args) -> Result<Config, String> {
-    let url: Uri = a.url.parse().map_err(|e| format!("bad URL {:?}: {e}", a.url))?;
+    let url: Uri = a
+        .url
+        .parse()
+        .map_err(|e| format!("bad URL {:?}: {e}", a.url))?;
     if url.scheme_str() != Some("http") {
         return Err("only http:// URLs are supported (no TLS)".into());
     }
     let mut cfg = Config::new(url);
-    cfg.method = Method::from_bytes(a.method.to_uppercase().as_bytes()).map_err(|_| format!("bad method {:?}", a.method))?;
+    cfg.method = Method::from_bytes(a.method.to_uppercase().as_bytes())
+        .map_err(|_| format!("bad method {:?}", a.method))?;
     for h in &a.headers {
-        let (k, v) = h.split_once(':').ok_or_else(|| format!("header {h:?} must be 'Name: value'"))?;
-        let k = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|_| format!("bad header name in {h:?}"))?;
-        let v = HeaderValue::from_str(v.trim()).map_err(|_| format!("bad header value in {h:?}"))?;
+        let (k, v) = h
+            .split_once(':')
+            .ok_or_else(|| format!("header {h:?} must be 'Name: value'"))?;
+        let k = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| format!("bad header name in {h:?}"))?;
+        let v =
+            HeaderValue::from_str(v.trim()).map_err(|_| format!("bad header value in {h:?}"))?;
         cfg.headers.push((k, v));
     }
     cfg.body = match (&a.body, &a.body_file) {
         (Some(_), Some(_)) => return Err("use either -d or -D".into()),
         (Some(b), None) => Bytes::from(b.clone()),
-        (None, Some(p)) => Bytes::from(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+        (None, Some(p)) => {
+            Bytes::from(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)
+        }
         (None, None) => Bytes::new(),
     };
     cfg.concurrency = a.concurrency.max(1);

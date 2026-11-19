@@ -66,16 +66,22 @@ fn client(cfg: &Config) -> HttpClient {
     let mut conn = HttpConnector::new();
     conn.set_nodelay(true);
     conn.set_connect_timeout(Some(cfg.timeout));
-    Client::builder(TokioExecutor::new()).pool_max_idle_per_host(cfg.concurrency).build(conn)
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(cfg.concurrency)
+        .build(conn)
 }
 
 /// Send one request and read the whole body.
 async fn send_one(client: &HttpClient, cfg: &Config) -> Outcome {
-    let mut req = Request::builder().method(cfg.method.clone()).uri(cfg.url.clone());
+    let mut req = Request::builder()
+        .method(cfg.method.clone())
+        .uri(cfg.url.clone());
     for (k, v) in &cfg.headers {
         req = req.header(k, v);
     }
-    let req = req.body(Full::new(cfg.body.clone())).expect("valid request");
+    let req = req
+        .body(Full::new(cfg.body.clone()))
+        .expect("valid request");
     let work = async {
         let resp = client.request(req).await.map_err(|e| {
             if e.is_connect() {
@@ -85,8 +91,15 @@ async fn send_one(client: &HttpClient, cfg: &Config) -> Outcome {
             }
         })?;
         let status = resp.status().as_u16();
-        let body = resp.into_body().collect().await.map_err(|_| "body".to_string())?;
-        Ok::<_, String>(Outcome::Response { status, bytes: body.to_bytes().len() as u64 })
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| "body".to_string())?;
+        Ok::<_, String>(Outcome::Response {
+            status,
+            bytes: body.to_bytes().len() as u64,
+        })
     };
     match tokio::time::timeout(cfg.timeout, work).await {
         Err(_) => Outcome::Error("timeout".into()),
@@ -106,10 +119,21 @@ pub async fn run(cfg: Arc<Config>, rec: Arc<Recorder>, cancel: Arc<AtomicBool>) 
 async fn run_closed(cfg: Arc<Config>, rec: Arc<Recorder>, cancel: Arc<AtomicBool>) {
     let client = client(&cfg);
     let issued = Arc::new(AtomicU64::new(0));
-    let deadline = Instant::now() + if let Stop::Duration(d) = cfg.stop { d } else { Duration::ZERO };
+    let deadline = Instant::now()
+        + if let Stop::Duration(d) = cfg.stop {
+            d
+        } else {
+            Duration::ZERO
+        };
     let mut set = JoinSet::new();
     for _ in 0..cfg.concurrency.max(1) {
-        let (cfg, rec, cancel, client, issued) = (cfg.clone(), rec.clone(), cancel.clone(), client.clone(), issued.clone());
+        let (cfg, rec, cancel, client, issued) = (
+            cfg.clone(),
+            rec.clone(),
+            cancel.clone(),
+            client.clone(),
+            issued.clone(),
+        );
         set.spawn(async move {
             while !cancel.load(Relaxed) {
                 match cfg.stop {

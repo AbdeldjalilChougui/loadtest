@@ -21,11 +21,17 @@ struct ServerState {
     stall: Option<(Instant, Instant)>,
 }
 
-async fn handle(req: Request<Incoming>, st: Arc<ServerState>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn handle(
+    req: Request<Incoming>,
+    st: Arc<ServerState>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let n = st.hits.fetch_add(1, Relaxed);
     let path = req.uri().path().to_string();
     let reply = |code: u16, body: &'static str| {
-        Ok(Response::builder().status(StatusCode::from_u16(code).unwrap()).body(Full::new(Bytes::from(body))).unwrap())
+        Ok(Response::builder()
+            .status(StatusCode::from_u16(code).unwrap())
+            .body(Full::new(Bytes::from(body)))
+            .unwrap())
     };
     match path.as_str() {
         "/ok" => reply(200, "ok"),
@@ -61,14 +67,19 @@ async fn server(stall: Option<(Duration, Duration)>) -> (SocketAddr, Arc<ServerS
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let t0 = Instant::now();
-    let st = Arc::new(ServerState { hits: AtomicU64::new(0), stall: stall.map(|(a, b)| (t0 + a, t0 + b)) });
+    let st = Arc::new(ServerState {
+        hits: AtomicU64::new(0),
+        stall: stall.map(|(a, b)| (t0 + a, t0 + b)),
+    });
     let st2 = st.clone();
     tokio::spawn(async move {
         while let Ok((s, _)) = l.accept().await {
             let st = st2.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |r| handle(r, st.clone()));
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(s), svc).await;
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
             });
         }
     });
@@ -97,7 +108,11 @@ async fn fixed_count_closed_model() {
     assert_eq!(r.status_codes["200"], 2000);
     assert_eq!(r.errors, 0);
     assert_eq!(r.bytes, 4000);
-    assert_eq!(st.hits.load(Relaxed), 2000, "exactly n requests reach the server");
+    assert_eq!(
+        st.hits.load(Relaxed),
+        2000,
+        "exactly n requests reach the server"
+    );
     assert_eq!(r.histogram.iter().map(|b| b.count).sum::<u64>(), 2000);
     assert!(r.latency_ms.p50 <= r.latency_ms.p99 && r.latency_ms.p99 <= r.latency_ms.max);
     assert!(r.requests_per_sec > 100.0);
@@ -126,7 +141,10 @@ async fn duration_mode_stops_on_time() {
     let t = Instant::now();
     let r = go(c).await;
     let el = t.elapsed();
-    assert!(el >= Duration::from_millis(500) && el < Duration::from_millis(900), "{el:?}");
+    assert!(
+        el >= Duration::from_millis(500) && el < Duration::from_millis(900),
+        "{el:?}"
+    );
     // 5 workers * ~5 requests of 100 ms each.
     assert!((20..=35).contains(&r.requests), "{}", r.requests);
     assert!(r.latency_ms.p50 >= 100.0);
@@ -142,7 +160,11 @@ async fn open_model_hits_the_target_rate() {
     let r = go(c).await;
     assert_eq!(r.requests, 400, "one request per 2.5 ms for 1 s");
     assert!((0.9..1.2).contains(&r.duration_secs), "{}", r.duration_secs);
-    assert!((330.0..450.0).contains(&r.requests_per_sec), "{}", r.requests_per_sec);
+    assert!(
+        (330.0..450.0).contains(&r.requests_per_sec),
+        "{}",
+        r.requests_per_sec
+    );
     assert_eq!(r.model, "open");
 }
 
@@ -165,12 +187,28 @@ async fn open_model_exposes_a_stall_that_the_closed_model_hides() {
     let open = go(open).await;
 
     // Both saw one ~500 ms response...
-    assert!(closed.latency_ms.max >= 400.0, "closed max {}", closed.latency_ms.max);
-    assert!(open.latency_ms.max >= 400.0, "open max {}", open.latency_ms.max);
+    assert!(
+        closed.latency_ms.max >= 400.0,
+        "closed max {}",
+        closed.latency_ms.max
+    );
+    assert!(
+        open.latency_ms.max >= 400.0,
+        "open max {}",
+        open.latency_ms.max
+    );
     // ...but the closed model sent nothing while it waited, so its percentiles look healthy.
-    assert!(closed.latency_ms.p99 < 50.0, "closed p99 {}", closed.latency_ms.p99);
+    assert!(
+        closed.latency_ms.p99 < 50.0,
+        "closed p99 {}",
+        closed.latency_ms.p99
+    );
     // The open model kept its schedule: ~50 of ~150 requests were due during the stall.
-    assert!(open.latency_ms.p75 > 50.0, "open p75 {}", open.latency_ms.p75);
+    assert!(
+        open.latency_ms.p75 > 50.0,
+        "open p75 {}",
+        open.latency_ms.p75
+    );
     assert!(open.requests >= 145, "open sent {}", open.requests);
 }
 
@@ -185,7 +223,10 @@ async fn timeouts_and_connection_errors_are_classified() {
     assert_eq!(r.error_kinds["timeout"], 6);
     assert_eq!(r.responses, 0);
 
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let mut c = cfg(dead, "/");
     c.concurrency = 2;
     c.stop = Stop::Requests(4);
@@ -198,7 +239,10 @@ async fn method_headers_and_body_are_sent() {
     let (addr, _) = server(None).await;
     let mut c = cfg(addr, "/echo");
     c.method = Method::POST;
-    c.headers.push((HeaderName::from_static("x-test"), HeaderValue::from_static("yes")));
+    c.headers.push((
+        HeaderName::from_static("x-test"),
+        HeaderValue::from_static("yes"),
+    ));
     c.body = Bytes::from_static(b"ping");
     c.concurrency = 3;
     c.stop = Stop::Requests(30);
@@ -213,7 +257,17 @@ async fn json_report_has_the_documented_fields() {
     c.stop = Stop::Requests(50);
     c.concurrency = 5;
     let v: serde_json::Value = serde_json::from_str(&go(c).await.to_json()).unwrap();
-    for k in ["url", "model", "requests", "errors", "requests_per_sec", "latency_ms", "histogram", "status_codes", "timeline"] {
+    for k in [
+        "url",
+        "model",
+        "requests",
+        "errors",
+        "requests_per_sec",
+        "latency_ms",
+        "histogram",
+        "status_codes",
+        "timeline",
+    ] {
         assert!(v.get(k).is_some(), "missing {k}");
     }
     for k in ["min", "mean", "p50", "p90", "p99", "p999", "max"] {

@@ -116,7 +116,9 @@ impl Recorder {
         let elapsed = self.started.elapsed();
         Snapshot {
             elapsed,
-            active: g.last_done.map_or(elapsed, |t| t.duration_since(self.started)),
+            active: g
+                .last_done
+                .map_or(elapsed, |t| t.duration_since(self.started)),
             hist: g.hist,
             statuses: g.statuses,
             errors: g.errors,
@@ -135,7 +137,13 @@ mod tests {
     fn records_latency_status_and_errors() {
         let r = Recorder::new();
         for ms in 1..=100 {
-            r.record(Duration::from_millis(ms), Outcome::Response { status: 200, bytes: 10 });
+            r.record(
+                Duration::from_millis(ms),
+                Outcome::Response {
+                    status: 200,
+                    bytes: 10,
+                },
+            );
         }
         r.record(Duration::from_secs(2), Outcome::Error("timeout".into()));
         let s = r.snapshot();

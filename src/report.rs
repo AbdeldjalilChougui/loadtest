@@ -57,7 +57,18 @@ impl Report {
         let h = &s.hist;
         let ms = |v: u64| v as f64 / 1000.0;
         let latency = if s.done == 0 {
-            Latency { min: 0.0, mean: 0.0, stdev: 0.0, max: 0.0, p50: 0.0, p75: 0.0, p90: 0.0, p95: 0.0, p99: 0.0, p999: 0.0 }
+            Latency {
+                min: 0.0,
+                mean: 0.0,
+                stdev: 0.0,
+                max: 0.0,
+                p50: 0.0,
+                p75: 0.0,
+                p90: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                p999: 0.0,
+            }
         } else {
             Latency {
                 min: ms(h.min()),
@@ -87,7 +98,11 @@ impl Report {
             bytes_per_sec: s.bytes as f64 / secs,
             latency_ms: latency,
             histogram: histogram(s, 10),
-            status_codes: s.statuses.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            status_codes: s
+                .statuses
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect(),
             error_kinds: s.errors.clone(),
             timeline: s.per_sec.clone(),
         }
@@ -101,17 +116,33 @@ impl Report {
         let mut o = String::new();
         let l = &self.latency_ms;
         let mode = match self.target_rate {
-            Some(r) => format!("open model, target {r} req/s, max {} in flight", self.concurrency),
+            Some(r) => format!(
+                "open model, target {r} req/s, max {} in flight",
+                self.concurrency
+            ),
             None => format!("closed model, {} connections", self.concurrency),
         };
         let _ = writeln!(o, "{} {} ({mode})", self.method, self.url);
         let _ = writeln!(o, "\nSummary:");
-        let _ = writeln!(o, "  Requests:      {} ({} errors)", self.requests, self.errors);
+        let _ = writeln!(
+            o,
+            "  Requests:      {} ({} errors)",
+            self.requests, self.errors
+        );
         let _ = writeln!(o, "  Duration:      {:.3} s", self.duration_secs);
         let _ = writeln!(o, "  Requests/sec:  {:.1}", self.requests_per_sec);
-        let _ = writeln!(o, "  Transfer:      {} ({}/s)", human_bytes(self.bytes as f64), human_bytes(self.bytes_per_sec));
+        let _ = writeln!(
+            o,
+            "  Transfer:      {} ({}/s)",
+            human_bytes(self.bytes as f64),
+            human_bytes(self.bytes_per_sec)
+        );
         let _ = writeln!(o, "\nLatency (ms):");
-        let _ = writeln!(o, "  min {:.3}  mean {:.3}  stdev {:.3}  max {:.3}", l.min, l.mean, l.stdev, l.max);
+        let _ = writeln!(
+            o,
+            "  min {:.3}  mean {:.3}  stdev {:.3}  max {:.3}",
+            l.min, l.mean, l.stdev, l.max
+        );
         let _ = writeln!(
             o,
             "  p50 {:.3}  p75 {:.3}  p90 {:.3}  p95 {:.3}  p99 {:.3}  p99.9 {:.3}",
@@ -119,7 +150,13 @@ impl Report {
         );
         if self.requests > 0 {
             let _ = writeln!(o, "\nLatency histogram:");
-            let peak = self.histogram.iter().map(|b| b.count).max().unwrap_or(1).max(1);
+            let peak = self
+                .histogram
+                .iter()
+                .map(|b| b.count)
+                .max()
+                .unwrap_or(1)
+                .max(1);
             for b in &self.histogram {
                 let bar = "■".repeat(((b.count as f64 / peak as f64) * 40.0).ceil() as usize);
                 let _ = writeln!(o, "  {:>10.3} ms [{:>8}] |{bar}", b.le_ms, b.count);
@@ -156,7 +193,10 @@ fn histogram(s: &Snapshot, n: usize) -> Vec<Bucket> {
     counts
         .into_iter()
         .enumerate()
-        .map(|(i, count)| Bucket { le_ms: (lo + width * (i as u64 + 1)).min(hi) as f64 / 1000.0, count })
+        .map(|(i, count)| Bucket {
+            le_ms: (lo + width * (i as u64 + 1)).min(hi) as f64 / 1000.0,
+            count,
+        })
         .collect()
 }
 
@@ -193,7 +233,13 @@ mod tests {
     fn histogram_buckets_add_up_and_report_serializes() {
         let r = Recorder::new();
         for i in 0..1000u64 {
-            r.record(Duration::from_micros(100 + i * 37), Outcome::Response { status: 200 + (i % 2) as u16 * 304, bytes: 5 });
+            r.record(
+                Duration::from_micros(100 + i * 37),
+                Outcome::Response {
+                    status: 200 + (i % 2) as u16 * 304,
+                    bytes: 5,
+                },
+            );
         }
         r.record(Duration::from_millis(5), Outcome::Error("timeout".into()));
         let snap = r.snapshot();
@@ -205,9 +251,15 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&rep.to_json()).unwrap();
         assert_eq!(v["requests"], 1001);
         assert_eq!(v["model"], "closed");
-        assert!(v["latency_ms"]["p99"].as_f64().unwrap() > v["latency_ms"]["p50"].as_f64().unwrap());
+        assert!(
+            v["latency_ms"]["p99"].as_f64().unwrap() > v["latency_ms"]["p50"].as_f64().unwrap()
+        );
         let text = rep.to_text();
-        assert!(text.contains("Requests/sec") && text.contains("[504] 500") && text.contains("timeout: 1"));
+        assert!(
+            text.contains("Requests/sec")
+                && text.contains("[504] 500")
+                && text.contains("timeout: 1")
+        );
     }
 
     #[test]
