@@ -10,6 +10,12 @@
 //! spent waiting for a free connection (at most `concurrency` in flight) counts against the
 //! server. A stall shows up in every request that should have been sent during it. The
 //! dispatcher never waits for responses, so it keeps the schedule while the server stalls.
+//!
+//! The open model also records **dispatcher lag** per request: how late its task started
+//! running compared with `start + i/rate`. Tokio's timer adds up to ~1 ms of that; much
+//! more means the generator itself (the dispatcher, or a runtime busy with thousands of
+//! request tasks) could not keep up, so the tail is partly client time. The report warns
+//! when the lag p99 crosses [`Config::max_dispatch_lag`] (see `report::lag_threshold`).
 
 use crate::stats::{Outcome, Recorder};
 use bytes::Bytes;
@@ -43,6 +49,9 @@ pub struct Config {
     /// Requests per second for the open model; `None` for the closed model.
     pub rate: Option<f64>,
     pub timeout: Duration,
+    /// Open model: dispatcher-lag p99 above this marks the client as saturated.
+    /// `None` uses the default, `max(10 ms, 5% of 1/rate)`.
+    pub max_dispatch_lag: Option<Duration>,
 }
 
 impl Config {
@@ -56,6 +65,7 @@ impl Config {
             stop: Stop::Requests(200),
             rate: None,
             timeout: Duration::from_secs(20),
+            max_dispatch_lag: None,
         }
     }
 }
@@ -166,16 +176,21 @@ async fn run_open(cfg: Arc<Config>, rec: Arc<Recorder>, cancel: Arc<AtomicBool>,
         if cancel.load(Relaxed) {
             break;
         }
-        tokio::time::sleep_until(start + offset).await;
+        let due = start + offset;
+        tokio::time::sleep_until(due).await;
         // The clock starts when the dispatcher fires. Tokio timers wake up to ~1 ms late;
         // that slop is ours, not the server's, so it is left out. What does count is any
         // wait for a free slot below, which only happens when the server is slow.
         let scheduled = Instant::now();
         let (cfg, rec, client, slots) = (cfg.clone(), rec.clone(), client.clone(), slots.clone());
         set.spawn(async move {
+            // Dispatcher lag: from the due time until this task actually runs. It covers a
+            // late timer, a dispatcher that fell behind and a run queue full of tasks, all
+            // client-side. The slot wait below is server-side, so it is not included.
+            let lag = Instant::now().saturating_duration_since(due);
             let _permit = slots.acquire_owned().await.expect("semaphore closed");
             let o = send_one(&client, &cfg).await;
-            rec.record(scheduled.elapsed(), o);
+            rec.record_open(scheduled.elapsed(), lag, o);
         });
         i += 1;
         // Reap finished tasks so the set does not grow without bound on long runs.

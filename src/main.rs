@@ -43,6 +43,10 @@ struct Args {
     /// Per-request timeout.
     #[arg(short = 't', long, default_value = "20s", value_parser = parse_duration)]
     timeout: Duration,
+    /// Open model: warn that the client saturated when the dispatcher-lag p99 exceeds this
+    /// (default: the larger of 10ms and 5% of 1/rate).
+    #[arg(long, value_parser = parse_duration)]
+    max_dispatch_lag: Option<Duration>,
     /// Print the report as JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -97,6 +101,7 @@ fn build(a: &Args) -> Result<Config, String> {
         cfg.rate = Some(r);
     }
     cfg.timeout = a.timeout;
+    cfg.max_dispatch_lag = a.max_dispatch_lag;
     Ok(cfg)
 }
 
@@ -144,6 +149,10 @@ async fn main() {
     }
     if args.json {
         println!("{}", report.to_json());
+        // The text report carries the warning itself; with JSON on stdout, say it on stderr.
+        if let Some(w) = report.saturation_warning() {
+            eprintln!("{w}");
+        }
     } else {
         print!("{}", report.to_text());
     }

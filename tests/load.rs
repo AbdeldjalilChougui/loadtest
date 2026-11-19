@@ -274,4 +274,10 @@ async fn json_report_has_the_documented_fields() {
         assert!(v["latency_ms"][k].is_number(), "missing latency_ms.{k}");
     }
     assert_eq!(v["requests"], 50);
+    // Closed model: no dispatcher, so no lag and never saturated.
+    assert!(v["dispatch_lag_ms"].is_null());
+    assert_eq!(v["client_saturated"], false);
+    if cfg!(unix) {
+        assert!(v["client_cpu_secs"].is_number() && v["client_cpu_percent"].is_number());
+    }
 }

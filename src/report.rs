@@ -5,6 +5,7 @@ use crate::stats::Snapshot;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Latency {
@@ -18,6 +19,16 @@ pub struct Latency {
     pub p95: f64,
     pub p99: f64,
     pub p999: f64,
+}
+
+/// Open model: how late request tasks started compared with their schedule, in ms.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DispatchLag {
+    pub p50: f64,
+    pub p99: f64,
+    pub max: f64,
+    /// The p99 limit used for `client_saturated`.
+    pub threshold: f64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -44,6 +55,15 @@ pub struct Report {
     pub bytes_per_sec: f64,
     /// All latencies in milliseconds. Open model: measured from the scheduled send time.
     pub latency_ms: Latency,
+    /// Open model only (`null` in the closed model).
+    pub dispatch_lag_ms: Option<DispatchLag>,
+    /// True when the dispatcher-lag p99 exceeded its threshold: the generator could not
+    /// keep the schedule, so the latency tail includes client time. Always false (closed).
+    pub client_saturated: bool,
+    /// CPU time (user + system) the generator process used; `null` where not measured.
+    pub client_cpu_secs: Option<f64>,
+    /// `client_cpu_secs` as a percentage of one core over the run (can exceed 100).
+    pub client_cpu_percent: Option<f64>,
     pub histogram: Vec<Bucket>,
     pub status_codes: BTreeMap<String, u64>,
     pub error_kinds: BTreeMap<String, u64>,
@@ -83,6 +103,19 @@ impl Report {
                 p999: s.quantile_ms(0.999),
             }
         };
+        let dispatch_lag = match cfg.rate {
+            Some(rate) if !s.lag.is_empty() => Some(DispatchLag {
+                p50: s.lag_quantile_ms(0.5),
+                p99: s.lag_quantile_ms(0.99),
+                max: s.lag.max() as f64 / 1000.0,
+                threshold: lag_threshold(rate, cfg.max_dispatch_lag).as_secs_f64() * 1000.0,
+            }),
+            _ => None,
+        };
+        let client_saturated = dispatch_lag
+            .as_ref()
+            .is_some_and(|l| is_saturated(l.p99, l.threshold));
+        let wall = s.elapsed.as_secs_f64().max(1e-9);
         Report {
             url: cfg.url.to_string(),
             method: cfg.method.to_string(),
@@ -97,6 +130,10 @@ impl Report {
             bytes: s.bytes,
             bytes_per_sec: s.bytes as f64 / secs,
             latency_ms: latency,
+            dispatch_lag_ms: dispatch_lag,
+            client_saturated,
+            client_cpu_secs: s.cpu.map(|c| c.as_secs_f64()),
+            client_cpu_percent: s.cpu.map(|c| c.as_secs_f64() / wall * 100.0),
             histogram: histogram(s, 10),
             status_codes: s
                 .statuses
@@ -106,6 +143,25 @@ impl Report {
             error_kinds: s.errors.clone(),
             timeline: s.per_sec.clone(),
         }
+    }
+
+    /// The warning printed when the generator could not keep up, if it could not.
+    pub fn saturation_warning(&self) -> Option<String> {
+        let d = self
+            .dispatch_lag_ms
+            .as_ref()
+            .filter(|_| self.client_saturated)?;
+        Some(format!(
+            "WARNING: the load generator could not keep up with {} req/s: requests started \
+             late (dispatcher lag p99 {:.3} ms > limit {:.3} ms, max {:.3} ms). The client is \
+             saturated, so the latency tail includes client time, not only server time, and \
+             the target rate was not really offered. Lower the rate (-q), or run the \
+             generator on another machine (or one with more free cores).",
+            self.target_rate.unwrap_or_default(),
+            d.p99,
+            d.threshold,
+            d.max
+        ))
     }
 
     pub fn to_json(&self) -> String {
@@ -137,6 +193,13 @@ impl Report {
             human_bytes(self.bytes as f64),
             human_bytes(self.bytes_per_sec)
         );
+        if let (Some(secs), Some(pct)) = (self.client_cpu_secs, self.client_cpu_percent) {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let _ = writeln!(
+                o,
+                "  Client CPU:    {secs:.3} s ({pct:.0}% of one core, {cores} cores available)"
+            );
+        }
         let _ = writeln!(o, "\nLatency (ms):");
         let _ = writeln!(
             o,
@@ -148,6 +211,20 @@ impl Report {
             "  p50 {:.3}  p75 {:.3}  p90 {:.3}  p95 {:.3}  p99 {:.3}  p99.9 {:.3}",
             l.p50, l.p75, l.p90, l.p95, l.p99, l.p999
         );
+        if let Some(d) = &self.dispatch_lag_ms {
+            let _ = writeln!(
+                o,
+                "\nDispatcher lag (ms, how late requests left vs. schedule):"
+            );
+            let _ = writeln!(
+                o,
+                "  p50 {:.3}  p99 {:.3}  max {:.3}  (limit p99 {:.3})",
+                d.p50, d.p99, d.max, d.threshold
+            );
+        }
+        if let Some(w) = self.saturation_warning() {
+            let _ = writeln!(o, "\n{w}");
+        }
         if self.requests > 0 {
             let _ = writeln!(o, "\nLatency histogram:");
             let peak = self
@@ -176,6 +253,22 @@ impl Report {
         }
         o
     }
+}
+
+/// Default floor for [`lag_threshold`]. Tokio's 1 ms timer alone puts the lag p50 near
+/// 1-1.5 ms, and a busy (but not saturated) host adds a few ms at p99; a saturated
+/// generator falls behind by tens to hundreds of ms and keeps sliding.
+pub const DEFAULT_LAG_FLOOR: Duration = Duration::from_millis(10);
+
+/// The dispatcher-lag p99 above which the client counts as saturated: `max` if given,
+/// otherwise the larger of [`DEFAULT_LAG_FLOOR`] and 5% of the interval between requests.
+pub fn lag_threshold(rate: f64, max: Option<Duration>) -> Duration {
+    max.unwrap_or_else(|| DEFAULT_LAG_FLOOR.max(Duration::from_secs_f64(0.05 / rate)))
+}
+
+/// Whether a dispatcher-lag p99 (ms) over its threshold (ms) means the client saturated.
+pub fn is_saturated(lag_p99_ms: f64, threshold_ms: f64) -> bool {
+    lag_p99_ms > threshold_ms
 }
 
 /// `n` equal-width buckets from the minimum to the maximum latency.
@@ -227,7 +320,6 @@ pub fn describe_stop(stop: Stop) -> String {
 mod tests {
     use super::*;
     use crate::stats::{Outcome, Recorder};
-    use std::time::Duration;
 
     #[test]
     fn histogram_buckets_add_up_and_report_serializes() {
@@ -260,6 +352,69 @@ mod tests {
                 && text.contains("[504] 500")
                 && text.contains("timeout: 1")
         );
+    }
+
+    #[test]
+    fn lag_threshold_and_saturation() {
+        // Fast rates: the 10 ms floor wins. Slow rates: 5% of the interval wins.
+        assert_eq!(lag_threshold(10_000.0, None), Duration::from_millis(10));
+        assert_eq!(lag_threshold(5.0, None), Duration::from_millis(10));
+        assert_eq!(lag_threshold(2.0, None), Duration::from_millis(25));
+        assert_eq!(lag_threshold(0.5, None), Duration::from_millis(100));
+        assert_eq!(
+            lag_threshold(1.0, Some(Duration::from_micros(300))),
+            Duration::from_micros(300)
+        );
+        assert!(!is_saturated(10.0, 10.0));
+        assert!(is_saturated(10.001, 10.0));
+    }
+
+    #[test]
+    fn warning_appears_only_when_the_lag_p99_is_over_the_limit() {
+        let mut cfg = Config::new("http://127.0.0.1:1/".parse().unwrap());
+        cfg.rate = Some(1000.0);
+        let report = |cfg: &Config, lag_ms: u64| {
+            let r = Recorder::new();
+            for _ in 0..100 {
+                r.record_open(
+                    Duration::from_millis(1),
+                    Duration::from_millis(lag_ms),
+                    Outcome::Response {
+                        status: 200,
+                        bytes: 1,
+                    },
+                );
+            }
+            Report::new(cfg, &r.snapshot())
+        };
+
+        let ok = report(&cfg, 3);
+        assert!(!ok.client_saturated);
+        assert!(ok.saturation_warning().is_none());
+        assert!(ok.to_text().contains("Dispatcher lag") && !ok.to_text().contains("WARNING"));
+        let lag = ok.dispatch_lag_ms.as_ref().unwrap();
+        assert_eq!(lag.threshold, 10.0);
+
+        let bad = report(&cfg, 30);
+        assert!(bad.client_saturated);
+        let text = bad.to_text();
+        assert!(
+            text.contains("WARNING: the load generator could not keep up"),
+            "{text}"
+        );
+        assert!(text.contains("Lower the rate") && text.contains("another machine"));
+        let v: serde_json::Value = serde_json::from_str(&bad.to_json()).unwrap();
+        assert_eq!(v["client_saturated"], true);
+        assert!(v["dispatch_lag_ms"]["p99"].as_f64().unwrap() >= 29.0);
+
+        // An explicit, looser limit silences it.
+        cfg.max_dispatch_lag = Some(Duration::from_millis(50));
+        assert!(!report(&cfg, 30).client_saturated);
+
+        // The closed model has no lag section and never warns.
+        cfg.rate = None;
+        let closed = report(&cfg, 30);
+        assert!(closed.dispatch_lag_ms.is_none() && !closed.client_saturated);
     }
 
     #[test]

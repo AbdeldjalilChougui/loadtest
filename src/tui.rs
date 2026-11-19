@@ -1,7 +1,7 @@
 //! Live terminal UI: progress, current and overall throughput, latency percentiles,
 //! status codes and a requests-per-second sparkline. `q`, Esc or Ctrl-C stops the test.
 
-use crate::report::describe_stop;
+use crate::report::{describe_stop, is_saturated, lag_threshold};
 use crate::runner::{Config, Stop};
 use crate::stats::{Recorder, Snapshot};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -74,7 +74,7 @@ pub fn draw(f: &mut Frame, cfg: &Config, s: &Snapshot) {
         .unwrap_or(0);
     let overall = s.done as f64 / s.elapsed.as_secs_f64().max(1e-9);
     let q = |x| if s.done == 0 { 0.0 } else { s.quantile_ms(x) };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(format!(
             "requests/s  last second {last_full}   overall {overall:.1}"
         )),
@@ -93,6 +93,17 @@ pub fn draw(f: &mut Frame, cfg: &Config, s: &Snapshot) {
             }
         )),
     ];
+    if let Some(rate) = cfg.rate {
+        // Dispatcher lag: red once its p99 is over the limit (the generator is the bottleneck).
+        let limit = lag_threshold(rate, cfg.max_dispatch_lag).as_secs_f64() * 1000.0;
+        let p99 = s.lag_quantile_ms(0.99);
+        let line = Line::from(format!("lag p99 {p99:>8.3} ms (limit {limit:.1})"));
+        lines.push(if is_saturated(p99, limit) {
+            line.red().bold()
+        } else {
+            line.dim()
+        });
+    }
     f.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" latency ")),
         left,
@@ -196,5 +207,33 @@ mod tests {
         assert!(text.contains("200") && text.contains("98"));
         assert!(text.contains("timeout"));
         assert_eq!(progress(&cfg, &snap), 0.5);
+        assert!(
+            !text.contains("lag p99"),
+            "closed model has no dispatcher lag line"
+        );
+
+        let mut open = cfg.clone();
+        open.rate = Some(1000.0);
+        rec.record_open(
+            Duration::from_millis(1),
+            Duration::from_millis(40),
+            Outcome::Response {
+                status: 200,
+                bytes: 1,
+            },
+        );
+        let snap = rec.snapshot();
+        t.draw(|f| draw(f, &open, &snap)).unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("lag p99"),
+            "open model shows the dispatcher lag"
+        );
     }
 }

@@ -4,7 +4,9 @@ An HTTP load tester in the spirit of `wrk`, `wrk2` and `oha`, on Tokio + hyper. 
 either a fixed number of connections back to back (**closed model**) or a fixed request
 rate (**open model**) that does not hide server stalls (no coordinated omission). Latency
 goes into an HDR histogram; you get percentiles up to p99.9, a status-code breakdown,
-error classes, a live ratatui view while it runs and a JSON report at the end.
+error classes, a live ratatui view while it runs and a JSON report at the end. In the
+open model it also measures how late the generator itself sent each request, and warns
+when the client, not the server, is the bottleneck.
 
 ## Who it is for
 
@@ -52,11 +54,13 @@ loadtest http://127.0.0.1:8080/api -m POST -H 'Content-Type: application/json' \
 | `-q R` | target rate in requests/s: switches to the open model |
 | `-m`, `-H 'K: V'`, `-d`, `-D file` | method, headers, body, body from file |
 | `-t 20s` | per-request timeout (counted as error `timeout`) |
+| `--max-dispatch-lag 5ms` | open model: dispatcher-lag p99 above which the client counts as saturated (default: the larger of 10 ms and 5% of `1/rate`) |
 | `--json`, `-o file` | JSON report on stdout and/or to a file |
 | `--no-tui` | no live view (also off when stdout is not a terminal) |
 
 In a terminal the live view shows progress, requests/s (last second and overall),
-p50/p90/p99/p99.9/max, status codes and errors, and a requests-per-second sparkline;
+p50/p90/p99/p99.9/max (plus the dispatcher-lag p99 in the open model, red once it is
+over its limit), status codes and errors, and a requests-per-second sparkline;
 `q`, `Esc` or `Ctrl-C` stops early and still prints the report.
 
 ## Sample output
@@ -115,6 +119,38 @@ connection was stuck, so the freeze is a single sample out of 34 810 and p99 loo
 The open run kept its schedule, so every request that was due during a freeze
 waited, and p90/p95/p99 show what users would actually have felt.
 
+### Is the client the bottleneck?
+
+In the open model every request has a due time, `start + i/rate`. The **dispatcher lag**
+of a request is how late its task actually started running compared with that time. A
+healthy run shows about 1 ms (Tokio's timer has 1 ms granularity) and a few ms at p99 on a
+busy host. When the generator saturates (the dispatcher cannot spawn fast enough, or the
+runtime is buried under request tasks or starved of CPU) the lag climbs to tens or
+hundreds of ms. Then the measured tail is partly client time and the target rate was
+never really offered, so the report says so. Here is an open-model run at 200 000 req/s
+against `hello_server` on the laptop:
+
+```
+  Client CPU:    63.451 s (253% of one core, 8 cores available)
+  ...
+Dispatcher lag (ms, how late requests left vs. schedule):
+  p50 23.279  p99 153.855  max 155.775  (limit p99 10.000)
+
+WARNING: the load generator could not keep up with 200000 req/s: requests started late
+(dispatcher lag p99 153.855 ms > limit 10.000 ms, max 155.775 ms). The client is
+saturated, so the latency tail includes client time, not only server time, and the target
+rate was not really offered. Lower the rate (-q), or run the generator on another machine
+(or one with more free cores).
+```
+
+At 2 000 req/s the same section reads `p50 1.287  p99 2.731  max 6.291  (limit p99 10.000)`
+and there is no warning. The limit is the larger of 10 ms and 5% of the interval between
+requests; `--max-dispatch-lag` overrides it. With `--json` the warning goes to stderr, and
+the report carries `dispatch_lag_ms` (`p50`, `p99`, `max`, `threshold`) and
+`client_saturated: true`. `Client CPU` is the generator's own user + system time
+(`getrusage`, Unix only; JSON `client_cpu_secs` / `client_cpu_percent`, `null`
+elsewhere). Close to `100% × cores` means the generator machine is out of CPU.
+
 The JSON report (`--json`) has the same numbers plus the histogram buckets and a
 per-second timeline:
 
@@ -127,6 +163,8 @@ per-second timeline:
   "latency_ms": { "min": 20.448, "mean": 21.68, "stdev": 0.479, "max": 22.463,
                   "p50": 21.759, "p75": 21.935, "p90": 22.207, "p95": 22.319,
                   "p99": 22.463, "p999": 22.463 },
+  "dispatch_lag_ms": null, "client_saturated": false,
+  "client_cpu_secs": 0.031, "client_cpu_percent": 14.2,
   "histogram": [ { "le_ms": 20.65, "count": 1 }, ... ],
   "status_codes": { "200": 20 }, "error_kinds": {}, "timeline": [20]
 }
@@ -139,20 +177,29 @@ per-second timeline:
   request *i*; the request waits for one of `c` slots and its latency is measured from
   when the dispatcher fired, so slot waiting (the server being slow) counts and Tokio's
   ~1 ms timer slop does not. The dispatcher never waits for responses, so it keeps the
-  schedule during a stall.
-- `stats.rs`: a mutex-protected `hdrhistogram` (1 µs to 1 h, 3 significant digits),
-  status and error counters, bytes, and per-second completions.
-- `report.rs`: text and JSON reports, 10 equal-width histogram buckets.
+  schedule during a stall. Each request task also records its dispatcher lag (due time to
+  task start, before the slot wait).
+- `stats.rs`: a mutex-protected `hdrhistogram` (1 µs to 1 h, 3 significant digits), a
+  second one for dispatcher lag, status and error counters, bytes, per-second
+  completions, and the process CPU time (`getrusage`) since the start.
+- `report.rs`: text and JSON reports, 10 equal-width histogram buckets, the lag limit
+  and the client-saturation warning.
 - `tui.rs`: ratatui view redrawn every 100 ms from a snapshot; it runs on its own thread.
 
 ## Tests
 
-`cargo test`: 5 unit tests (recorder, report/JSON, histogram buckets add up, duration
-parsing, TUI rendered into ratatui's `TestBackend`) and 8 integration tests against a
-local hyper server: exactly *n* requests reach the server, status-code breakdown
-(200/404/503 thirds), duration mode stops on time, the open model hits its target rate,
-**the open model exposes a 500 ms stall that the closed model's p99 hides**, timeout and
-connection-refused classification, method/headers/body are sent, and the JSON fields.
+`cargo test`: 9 unit tests (recorder, dispatcher-lag histogram, process CPU time,
+report/JSON, histogram buckets add up, lag limit and saturation rule, the warning appears
+only over the limit, duration parsing, TUI rendered into ratatui's `TestBackend`) and 10
+integration tests against a local hyper server. `tests/load.rs`: exactly *n* requests
+reach the server, status-code breakdown (200/404/503 thirds), duration mode stops on time,
+the open model hits its target rate, **the open model exposes a 500 ms stall that the
+closed model's p99 hides**, timeout and connection-refused classification,
+method/headers/body are sent, and the JSON fields. `tests/saturation.rs` (its own binary,
+so the heavier tests do not steal its CPU): **a generator whose runtime is blocked for
+300 ms is flagged as saturated** (warning in the text, `client_saturated: true`), and a
+normal 200 req/s run is not. On a machine that is itself overloaded, that last test can
+fail, because then the client really is starved.
 
 ## Status / limitations
 
@@ -160,7 +207,9 @@ connection-refused classification, method/headers/body are sent, and the JSON fi
 - One URL per run (no request files, no scripting).
 - The open model spawns a task per request; at very high rates on one machine the
   generator itself becomes the bottleneck and latencies climb (on the laptop above it
-  holds 5 000 req/s with p99 around 4 ms, but not 20 000).
+  holds 5 000 req/s with p99 around 4 ms, but not 20 000). This is not fixed, but it is
+  now **detected**: the dispatcher-lag check prints a WARNING and sets
+  `client_saturated` when it happens (see "Is the client the bottleneck?").
 - Latency includes reading the full body; connection setup is included for new
   connections. There is no warm-up phase and no per-phase breakdown (DNS/connect/TTFB).
 - Recording takes a mutex per request; fine up to tens of thousands of requests/s.
