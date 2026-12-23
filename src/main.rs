@@ -2,8 +2,9 @@ use bytes::Bytes;
 use clap::Parser;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Uri};
-use loadtest::{parse_duration, Config, Recorder, Report, Stop};
+use loadtest::{parse_duration, Config, Limits, Recorder, Report, Stop};
 use std::io::IsTerminal;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,10 @@ use std::time::Duration;
 /// from the scheduled time, so server stalls are not hidden (no coordinated omission).
 #[derive(Parser, Debug)]
 #[command(version)]
+#[command(
+    after_help = "Exit codes: 0 success, 1 the report could not be written, \
+2 bad arguments, 3 a limit (--max-p99, --max-error-rate) was not met."
+)]
 struct Args {
     /// Target URL (http:// only).
     url: String,
@@ -44,9 +49,15 @@ struct Args {
     #[arg(short = 't', long, default_value = "20s", value_parser = parse_duration)]
     timeout: Duration,
     /// Open model: warn that the client saturated when the dispatcher-lag p99 exceeds this
-    /// (default: the larger of 10ms and 5% of 1/rate).
+    /// (default: the larger of 10ms, or 35ms on Windows, and 5% of 1/rate).
     #[arg(long, value_parser = parse_duration)]
     max_dispatch_lag: Option<Duration>,
+    /// Exit with code 3 if the latency p99 is above this, e.g. 200ms.
+    #[arg(long, value_parser = parse_duration)]
+    max_p99: Option<Duration>,
+    /// Exit with code 3 if more than this percentage of requests got no response or a 5xx.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_percent)]
+    max_error_rate: Option<f64>,
     /// Print the report as JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -56,6 +67,13 @@ struct Args {
     /// Never show the live TUI (it is off anyway when stdout is not a terminal).
     #[arg(long)]
     no_tui: bool,
+}
+
+fn parse_percent(s: &str) -> Result<f64, String> {
+    match s.trim_end_matches('%').parse::<f64>() {
+        Ok(v) if (0.0..=100.0).contains(&v) => Ok(v),
+        _ => Err("must be a percentage from 0 to 100".into()),
+    }
 }
 
 fn build(a: &Args) -> Result<Config, String> {
@@ -106,13 +124,13 @@ fn build(a: &Args) -> Result<Config, String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let args = Args::parse();
     let cfg = match build(&args) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     };
     let rec = Arc::new(Recorder::new());
@@ -142,9 +160,11 @@ async fn main() {
     }
 
     let report = Report::new(&cfg, &rec.snapshot());
+    let mut write_failed = false;
     if let Some(p) = &args.output {
         if let Err(e) = std::fs::write(p, report.to_json()) {
             eprintln!("error: writing {}: {e}", p.display());
+            write_failed = true;
         }
     }
     if args.json {
@@ -158,5 +178,19 @@ async fn main() {
     }
     if cancel.load(Relaxed) {
         eprintln!("(stopped early)");
+    }
+    let violations = report.violations(&Limits {
+        max_p99: args.max_p99,
+        max_error_rate: args.max_error_rate,
+    });
+    for v in &violations {
+        eprintln!("FAILED: {v}");
+    }
+    if write_failed {
+        ExitCode::from(1)
+    } else if !violations.is_empty() {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
     }
 }

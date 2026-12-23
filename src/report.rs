@@ -164,6 +164,47 @@ impl Report {
         ))
     }
 
+    /// Percentage of requests that got no response or a 5xx status.
+    pub fn error_rate(&self) -> f64 {
+        if self.requests == 0 {
+            return 0.0;
+        }
+        let server_errors: u64 = self
+            .status_codes
+            .iter()
+            .filter(|(code, _)| code.starts_with('5'))
+            .map(|(_, n)| n)
+            .sum();
+        (self.errors + server_errors) as f64 / self.requests as f64 * 100.0
+    }
+
+    /// One message per limit this run did not meet; empty means it passed. A run with limits
+    /// but no finished request fails, because nothing was measured.
+    pub fn violations(&self, limits: &Limits) -> Vec<String> {
+        let mut v = Vec::new();
+        if *limits != Limits::default() && self.requests == 0 {
+            v.push("no request finished, so the limits could not be checked".to_string());
+            return v;
+        }
+        if let Some(max) = limits.max_p99.map(|d| d.as_secs_f64() * 1000.0) {
+            if self.latency_ms.p99 > max {
+                v.push(format!(
+                    "latency p99 {:.3} ms is over the limit of {max:.3} ms",
+                    self.latency_ms.p99
+                ));
+            }
+        }
+        if let Some(max) = limits.max_error_rate {
+            if self.error_rate() > max {
+                v.push(format!(
+                    "error rate {:.3}% is over the limit of {max}%",
+                    self.error_rate()
+                ));
+            }
+        }
+        v
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("serializable")
     }
@@ -255,10 +296,21 @@ impl Report {
     }
 }
 
+/// Pass/fail limits for a run, for use in CI. `None` means no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Limits {
+    pub max_p99: Option<Duration>,
+    /// Percentage (0 to 100) of requests that got no response or a 5xx status.
+    pub max_error_rate: Option<f64>,
+}
+
 /// Default floor for [`lag_threshold`]. Tokio's 1 ms timer alone puts the lag p50 near
 /// 1-1.5 ms, and a busy (but not saturated) host adds a few ms at p99; a saturated
 /// generator falls behind by tens to hundreds of ms and keeps sliding.
-pub const DEFAULT_LAG_FLOOR: Duration = Duration::from_millis(10);
+///
+/// Windows timers tick every ~15.6 ms by default, so there a healthy request can start that
+/// late; the floor is a little over two ticks.
+pub const DEFAULT_LAG_FLOOR: Duration = Duration::from_millis(if cfg!(windows) { 35 } else { 10 });
 
 /// The dispatcher-lag p99 above which the client counts as saturated: `max` if given,
 /// otherwise the larger of [`DEFAULT_LAG_FLOOR`] and 5% of the interval between requests.
@@ -356,10 +408,10 @@ mod tests {
 
     #[test]
     fn lag_threshold_and_saturation() {
-        // Fast rates: the 10 ms floor wins. Slow rates: 5% of the interval wins.
-        assert_eq!(lag_threshold(10_000.0, None), Duration::from_millis(10));
-        assert_eq!(lag_threshold(5.0, None), Duration::from_millis(10));
-        assert_eq!(lag_threshold(2.0, None), Duration::from_millis(25));
+        // Fast rates: the floor wins. Slow rates: 5% of the interval wins.
+        assert_eq!(lag_threshold(10_000.0, None), DEFAULT_LAG_FLOOR);
+        assert_eq!(lag_threshold(5.0, None), DEFAULT_LAG_FLOOR);
+        assert_eq!(lag_threshold(1.0, None), Duration::from_millis(50));
         assert_eq!(lag_threshold(0.5, None), Duration::from_millis(100));
         assert_eq!(
             lag_threshold(1.0, Some(Duration::from_micros(300))),
@@ -393,9 +445,9 @@ mod tests {
         assert!(ok.saturation_warning().is_none());
         assert!(ok.to_text().contains("Dispatcher lag") && !ok.to_text().contains("WARNING"));
         let lag = ok.dispatch_lag_ms.as_ref().unwrap();
-        assert_eq!(lag.threshold, 10.0);
+        assert_eq!(lag.threshold, DEFAULT_LAG_FLOOR.as_secs_f64() * 1000.0);
 
-        let bad = report(&cfg, 30);
+        let bad = report(&cfg, 60);
         assert!(bad.client_saturated);
         let text = bad.to_text();
         assert!(
@@ -405,16 +457,47 @@ mod tests {
         assert!(text.contains("Lower the rate") && text.contains("another machine"));
         let v: serde_json::Value = serde_json::from_str(&bad.to_json()).unwrap();
         assert_eq!(v["client_saturated"], true);
-        assert!(v["dispatch_lag_ms"]["p99"].as_f64().unwrap() >= 29.0);
+        assert!(v["dispatch_lag_ms"]["p99"].as_f64().unwrap() >= 59.0);
 
         // An explicit, looser limit silences it.
-        cfg.max_dispatch_lag = Some(Duration::from_millis(50));
-        assert!(!report(&cfg, 30).client_saturated);
+        cfg.max_dispatch_lag = Some(Duration::from_millis(100));
+        assert!(!report(&cfg, 60).client_saturated);
 
         // The closed model has no lag section and never warns.
         cfg.rate = None;
         let closed = report(&cfg, 30);
         assert!(closed.dispatch_lag_ms.is_none() && !closed.client_saturated);
+    }
+
+    #[test]
+    fn limits_are_checked_against_p99_and_error_rate() {
+        let cfg = Config::new("http://127.0.0.1:1/".parse().unwrap());
+        let r = Recorder::new();
+        let limits = |p99_ms: Option<u64>, max_error_rate| Limits {
+            max_p99: p99_ms.map(Duration::from_millis),
+            max_error_rate,
+        };
+        let empty = Report::new(&cfg, &r.snapshot());
+        assert!(empty.violations(&Limits::default()).is_empty());
+        assert_eq!(empty.violations(&limits(Some(1), None)).len(), 1);
+
+        for status in [200, 200, 404, 500, 503] {
+            r.record(
+                Duration::from_millis(20),
+                Outcome::Response { status, bytes: 1 },
+            );
+        }
+        for _ in 0..3 {
+            r.record(Duration::from_millis(20), Outcome::Error("timeout".into()));
+        }
+        let rep = Report::new(&cfg, &r.snapshot());
+        // 3 without a response + 2 server errors out of 8; the 404 is not an error.
+        assert_eq!(rep.error_rate(), 62.5);
+        assert!(rep.violations(&Limits::default()).is_empty());
+        assert!(rep.violations(&limits(Some(50), Some(62.5))).is_empty());
+        let v = rep.violations(&limits(Some(5), Some(10.0)));
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v[0].contains("p99") && v[1].contains("62.500%"), "{v:?}");
     }
 
     #[test]

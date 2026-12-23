@@ -6,7 +6,7 @@ pub mod runner;
 pub mod stats;
 pub mod tui;
 
-pub use report::Report;
+pub use report::{Limits, Report};
 pub use runner::{run, Config, Stop};
 pub use stats::{Outcome, Recorder, Snapshot};
 
