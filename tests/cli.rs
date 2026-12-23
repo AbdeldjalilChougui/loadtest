@@ -3,7 +3,6 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 /// Answers every request with `status`, or never answers when it is `None`.
 fn server(status: Option<&'static str>) -> SocketAddr {
@@ -86,6 +85,8 @@ fn a_report_that_cannot_be_written_is_a_failure() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_does_not_wait_for_requests_in_flight() {
+    use std::time::{Duration, Instant};
+
     // Closed model stuck on a silent server; open model asleep until its next request.
     for args in [["-c", "2"], ["-q", "0.05"]] {
         let mut child = loadtest(server(None), &args);
