@@ -119,10 +119,26 @@ async fn send_one(client: &HttpClient, cfg: &Config) -> Outcome {
 }
 
 /// Run the test to completion (or until `cancel` is set). Results go into `rec`.
+///
+/// Cancelling aborts the requests in flight; they have no result, so they are not recorded.
 pub async fn run(cfg: Arc<Config>, rec: Arc<Recorder>, cancel: Arc<AtomicBool>) {
-    match cfg.rate {
-        None => run_closed(cfg, rec, cancel).await,
-        Some(r) => run_open(cfg, rec, cancel, r).await,
+    let work = async {
+        match cfg.rate {
+            None => run_closed(cfg.clone(), rec, cancel.clone()).await,
+            Some(r) => run_open(cfg.clone(), rec, cancel.clone(), r).await,
+        }
+    };
+    // Dropping `work` drops its `JoinSet`, which aborts every request task.
+    tokio::select! {
+        _ = work => {}
+        _ = cancelled(&cancel) => {}
+    }
+}
+
+/// Completes soon after `cancel` is set. It is a plain flag because the TUI thread sets it.
+async fn cancelled(cancel: &AtomicBool) {
+    while !cancel.load(Relaxed) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
