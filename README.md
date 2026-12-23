@@ -54,14 +54,27 @@ loadtest http://127.0.0.1:8080/api -m POST -H 'Content-Type: application/json' \
 | `-q R` | target rate in requests/s: switches to the open model |
 | `-m`, `-H 'K: V'`, `-d`, `-D file` | method, headers, body, body from file |
 | `-t 20s` | per-request timeout (counted as error `timeout`) |
-| `--max-dispatch-lag 5ms` | open model: dispatcher-lag p99 above which the client counts as saturated (default: the larger of 10 ms and 5% of `1/rate`) |
+| `--max-dispatch-lag 5ms` | open model: dispatcher-lag p99 above which the client counts as saturated (default: the larger of 10 ms (35 ms on Windows) and 5% of `1/rate`) |
+| `--max-p99 200ms` | exit with code 3 if the latency p99 is above this |
+| `--max-error-rate 1` | exit with code 3 if more than this percentage of requests got no response or a 5xx |
 | `--json`, `-o file` | JSON report on stdout and/or to a file |
 | `--no-tui` | no live view (also off when stdout is not a terminal) |
 
 In a terminal the live view shows progress, requests/s (last second and overall),
 p50/p90/p99/p99.9/max (plus the dispatcher-lag p99 in the open model, red once it is
 over its limit), status codes and errors, and a requests-per-second sparkline;
-`q`, `Esc` or `Ctrl-C` stops early and still prints the report.
+`q`, `Esc` or `Ctrl-C` stops early and still prints the report. Requests in flight at that
+moment are aborted and not counted.
+
+### In CI
+
+```sh
+loadtest http://127.0.0.1:8080/ -z 20s -q 500 --max-p99 200ms --max-error-rate 1 -o report.json
+```
+
+The report is printed as usual, and each limit that was not met is explained on stderr.
+Exit codes: `0` success, `1` the `-o` file could not be written, `2` bad arguments, `3` a
+limit was not met. Without limits the exit code is 0 even if requests failed.
 
 ## Sample output
 
@@ -145,7 +158,8 @@ rate was not really offered. Lower the rate (-q), or run the generator on anothe
 
 At 2 000 req/s the same section reads `p50 1.287  p99 2.731  max 6.291  (limit p99 10.000)`
 and there is no warning. The limit is the larger of 10 ms and 5% of the interval between
-requests; `--max-dispatch-lag` overrides it. With `--json` the warning goes to stderr, and
+requests (35 ms instead of 10 ms on Windows, whose timers tick every ~15.6 ms);
+`--max-dispatch-lag` overrides it. With `--json` the warning goes to stderr, and
 the report carries `dispatch_lag_ms` (`p50`, `p99`, `max`, `threshold`) and
 `client_saturated: true`. `Client CPU` is the generator's own user + system time
 (`getrusage`, Unix only; JSON `client_cpu_secs` / `client_cpu_percent`, `null`
@@ -188,10 +202,11 @@ per-second timeline:
 
 ## Tests
 
-`cargo test`: 9 unit tests (recorder, dispatcher-lag histogram, process CPU time,
+`cargo test`: 10 unit tests (recorder, dispatcher-lag histogram, process CPU time,
 report/JSON, histogram buckets add up, lag limit and saturation rule, the warning appears
-only over the limit, duration parsing, TUI rendered into ratatui's `TestBackend`) and 10
-integration tests against a local hyper server. `tests/load.rs`: exactly *n* requests
+only over the limit, pass/fail limits, duration parsing, TUI rendered into ratatui's `TestBackend`) and 13
+integration tests against local servers. `tests/cli.rs` runs the real binary: exit codes, and
+Ctrl-C with requests stuck in flight. `tests/load.rs`: exactly *n* requests
 reach the server, status-code breakdown (200/404/503 thirds), duration mode stops on time,
 the open model hits its target rate, **the open model exposes a 500 ms stall that the
 closed model's p99 hides**, timeout and connection-refused classification,
