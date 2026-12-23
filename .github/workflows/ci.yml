@@ -13,8 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is released too, and has no getrusage, so build and test it here.
-        os: [ubuntu-latest, windows-latest]
+        # Every OS that gets a release build. Windows has no getrusage, so it differs most.
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -24,5 +24,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The release cross-compiles the Intel Mac binary on this same runner.
+      - if: matrix.os == 'macos-15'
+        run: rustup target add x86_64-apple-darwin && cargo build --locked --target x86_64-apple-darwin
       # One test at a time: they measure timing and would disturb each other.
       - run: cargo test --locked -- --test-threads=1

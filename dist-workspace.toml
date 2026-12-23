@@ -16,3 +16,9 @@ install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
 allow-dirty = ["ci"]
+
+# dist's default macos-14 runners are gone and Intel ones are scarce; build both Mac
+# targets on Apple silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15"
